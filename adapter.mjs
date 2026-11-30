@@ -708,10 +708,9 @@ export function processToolsListResult(result, options = {}) {
     if (dshSchema && tool.inputSchema) {
       next.inputSchema = sanitizeJsonSchemaSubset(tool.inputSchema);
       if (tool.name === "apply_edits" && typeof next.description === "string") {
-        next.description = next.description.replace(
-          "8800 UTF-8 bytes total.",
-          "Response <=8800B (input size unrestricted)."
-        );
+        next.description = next.description
+          .replace(/8800B? UTF-8 (?:bytes total|max)\./, "Response <=8800B (input size unrestricted).")
+          .replace("Absolute cwd if no roots/list (Desktop 2.0 Hub).", "Absolute cwd.");
       }
     }
     if (annotations && !tool.annotations && DEFAULT_TOOL_ANNOTATIONS[tool.name]) {

@@ -125,13 +125,14 @@ function enforceMaxChars(text, maxChars) {
   return safeSliceStart(text, headBudget) + marker + safeSliceEnd(text, tailBudget);
 }
 
-function normalizeFileUri(val) {
+export function normalizeFileUri(val) {
   const raw = unwrapFileReference(val);
   if (typeof raw !== "string" || !/^file:\/\//i.test(raw)) return { value: val, changed: false };
+  const canonical = raw.replace(/^file:\/\/localhost(?=\/|$)/i, "file://");
   try {
-    return { value: fileURLToPath(raw), changed: true };
+    return { value: fileURLToPath(canonical), changed: true };
   } catch {
-    let stripped = raw.replace(/#.*$/, "").replace(/^file:\/\/(?:localhost)?\/?/i, "");
+    let stripped = canonical.replace(/#.*$/, "").replace(/^file:\/\/(?:localhost)?\/?/i, "");
     if (!/^[A-Za-z]:[\\/]/.test(stripped) && !stripped.startsWith("/") && !stripped.startsWith("\\\\")) {
       stripped = "/" + stripped;
     }
@@ -290,6 +291,46 @@ function parseRawArgumentsObject(rawArgs) {
   return { obj: {}, fromString: false, malformed: false };
 }
 
+function normalizeUriField(obj, key, notes) {
+  if (!obj || typeof obj[key] !== "string") return false;
+  const r = normalizeFileUri(obj[key]);
+  if (r.changed) {
+    obj[key] = r.value;
+    if (notes) notes.push("fileUri->path");
+  }
+  return r.changed;
+}
+
+function coerceSemiField(obj, key, notes) {
+  if (!obj || typeof obj[key] !== "string") return false;
+  const semi = coerceWindowsCommandSemicolons(obj[key]);
+  if (semi.changed) {
+    obj[key] = semi.value;
+    if (notes) notes.push("win32 ';'=>'&&'");
+  }
+  return semi.changed;
+}
+
+function resolveFieldAlias(h, canonical, aliases, notes) {
+  const candidates = [canonical, ...aliases]
+    .map((k) => [k, h[k]])
+    .filter(([, v]) => typeof v === "string");
+  if (candidates.length > 1 && new Set(candidates.map(([, v]) => v)).size > 1) {
+    return `Conflicting ${canonical} fields provided (${candidates.map(([k]) => k).join(" vs ")}). Pass only '${canonical}'.`;
+  }
+  if (h[canonical] === undefined) {
+    for (const alias of aliases) {
+      if (typeof h[alias] === "string") {
+        h[canonical] = h[alias];
+        delete h[alias];
+        notes.push(`${alias}->${canonical}`);
+        break;
+      }
+    }
+  }
+  return null;
+}
+
 export function coerceToolArgs(toolName, rawArgs, options = {}) {
   const strict = options.strict ?? process.env.AGY_FAST_STRICT === "1";
   const allowAutoRange = options.autoRange ?? process.env.AGY_FAST_AUTORANGE !== "0";
@@ -310,12 +351,8 @@ export function coerceToolArgs(toolName, rawArgs, options = {}) {
   if (args.cwd === undefined && typeof defaultCwd === "string" && defaultCwd.trim()) {
     args.cwd = path.resolve(defaultCwd.trim());
     notes.push("defaultCwd");
-  } else if (typeof args.cwd === "string") {
-    const r = normalizeFileUri(args.cwd);
-    if (r.changed) {
-      args.cwd = r.value;
-      notes.push("fileUri->path");
-    }
+  } else {
+    normalizeUriField(args, "cwd", notes);
   }
 
   if (toolName === "quick_outline") {
@@ -348,30 +385,14 @@ export function coerceToolArgs(toolName, rawArgs, options = {}) {
     coerceObjectArrayField(args, "slices", "slices->array", notes);
     if (Array.isArray(args.slices)) {
       let changed = false;
-      for (const s of args.slices) {
-        if (s && typeof s.path === "string") {
-          const r = normalizeFileUri(s.path);
-          if (r.changed) {
-            s.path = r.value;
-            changed = true;
-          }
-        }
-      }
+      for (const s of args.slices) changed = normalizeUriField(s, "path", null) || changed;
       if (changed) notes.push("fileUri->path");
     }
   } else if (toolName === "batch_search") {
     coerceObjectArrayField(args, "queries", "queries->array", notes);
     if (Array.isArray(args.queries)) {
       let changed = false;
-      for (const q of args.queries) {
-        if (q && typeof q.path === "string") {
-          const r = normalizeFileUri(q.path);
-          if (r.changed) {
-            q.path = r.value;
-            changed = true;
-          }
-        }
-      }
+      for (const q of args.queries) changed = normalizeUriField(q, "path", null) || changed;
       if (changed) notes.push("fileUri->path");
     }
   } else if (toolName === "run_checks") {
@@ -387,23 +408,9 @@ export function coerceToolArgs(toolName, rawArgs, options = {}) {
             args.commands[i] = semi.value;
             semiChanged = true;
           }
-          continue;
-        }
-        if (c && typeof c === "object") {
-          if (typeof c.cwd === "string") {
-            const r = normalizeFileUri(c.cwd);
-            if (r.changed) {
-              c.cwd = r.value;
-              uriChanged = true;
-            }
-          }
-          if (typeof c.command === "string") {
-            const semi = coerceWindowsCommandSemicolons(c.command);
-            if (semi.changed) {
-              c.command = semi.value;
-              semiChanged = true;
-            }
-          }
+        } else if (c && typeof c === "object") {
+          uriChanged = normalizeUriField(c, "cwd", null) || uriChanged;
+          semiChanged = coerceSemiField(c, "command", null) || semiChanged;
         }
       }
       if (uriChanged) notes.push("fileUri->path");
@@ -411,92 +418,27 @@ export function coerceToolArgs(toolName, rawArgs, options = {}) {
     }
   } else if (toolName === "apply_edits") {
     if (typeof args.verify === "string") {
-      const semi = coerceWindowsCommandSemicolons(args.verify);
-      if (semi.changed) {
-        args.verify = semi.value;
-        notes.push("win32 ';'=>'&&'");
-      }
+      coerceSemiField(args, "verify", notes);
     } else if (args.verify && typeof args.verify === "object") {
-      if (typeof args.verify.cwd === "string") {
-        const r = normalizeFileUri(args.verify.cwd);
-        if (r.changed) {
-          args.verify.cwd = r.value;
-          notes.push("fileUri->path");
-        }
-      }
-      if (typeof args.verify.command === "string") {
-        const semi = coerceWindowsCommandSemicolons(args.verify.command);
-        if (semi.changed) {
-          args.verify.command = semi.value;
-          notes.push("win32 ';'=>'&&'");
-        }
-      }
+      normalizeUriField(args.verify, "cwd", notes);
+      coerceSemiField(args.verify, "command", notes);
     }
     coerceObjectArrayField(args, "edits", "edits->array", notes);
     if (Array.isArray(args.edits)) {
       const baseCwd = typeof args.cwd === "string" && args.cwd ? args.cwd : process.cwd();
       for (const edit of args.edits) {
         if (!edit || typeof edit !== "object") continue;
-        if (typeof edit.path === "string") {
-          const r = normalizeFileUri(edit.path);
-          if (r.changed) {
-            edit.path = r.value;
-            notes.push("fileUri->path");
-          }
-        }
+        normalizeUriField(edit, "path", notes);
         coerceObjectArrayField(edit, "hunks", "hunks->array", notes);
         if (!Array.isArray(edit.hunks)) continue;
 
         for (const h of edit.hunks) {
           if (!h || typeof h !== "object") continue;
-          const tCandidates = [
-            ["target", h.target],
-            ["oldText", h.oldText],
-            ["old_string", h.old_string],
-          ].filter(([, v]) => typeof v === "string");
-          if (tCandidates.length > 1 && new Set(tCandidates.map(([, v]) => v)).size > 1) {
-            return {
-              args: rawArgs,
-              notes: [],
-              requestedMaxChars,
-              validationError: `Conflicting target fields provided (${tCandidates.map(([k]) => k).join(" vs ")}). Pass only 'target'.`,
-            };
-          }
-          if (h.target === undefined) {
-            if (typeof h.oldText === "string") {
-              h.target = h.oldText;
-              delete h.oldText;
-              notes.push("oldText->target");
-            } else if (typeof h.old_string === "string") {
-              h.target = h.old_string;
-              delete h.old_string;
-              notes.push("old_string->target");
-            }
-          }
-
-          const rCandidates = [
-            ["replacement", h.replacement],
-            ["newText", h.newText],
-            ["new_string", h.new_string],
-          ].filter(([, v]) => typeof v === "string");
-          if (rCandidates.length > 1 && new Set(rCandidates.map(([, v]) => v)).size > 1) {
-            return {
-              args: rawArgs,
-              notes: [],
-              requestedMaxChars,
-              validationError: `Conflicting replacement fields provided (${rCandidates.map(([k]) => k).join(" vs ")}). Pass only 'replacement'.`,
-            };
-          }
-          if (h.replacement === undefined) {
-            if (typeof h.newText === "string") {
-              h.replacement = h.newText;
-              delete h.newText;
-              notes.push("newText->replacement");
-            } else if (typeof h.new_string === "string") {
-              h.replacement = h.new_string;
-              delete h.new_string;
-              notes.push("new_string->replacement");
-            }
+          const err =
+            resolveFieldAlias(h, "target", ["oldText", "old_string"], notes) ||
+            resolveFieldAlias(h, "replacement", ["newText", "new_string"], notes);
+          if (err) {
+            return { args: rawArgs, notes: [], requestedMaxChars, validationError: err };
           }
         }
 
@@ -507,8 +449,6 @@ export function coerceToolArgs(toolName, rawArgs, options = {}) {
               : path.resolve(baseCwd, edit.path)
             : "";
 
-        // Guarded B1 shim: only convert empty-target hunk -> create when parent dir already exists
-        // (prevents creating stray nested dirs on typo paths). Not recommended for upstream core PR.
         if (
           edit.create === undefined &&
           absPath &&
@@ -524,23 +464,19 @@ export function coerceToolArgs(toolName, rawArgs, options = {}) {
           continue;
         }
 
-        // Guarded autoRange: skip replaceAll (range acts as safety fence), skip binary/huge files,
-        // and widen ONLY when exactly 1 file-wide match exists.
         if (allowAutoRange && absPath && fs.existsSync(absPath)) {
           try {
             const stat = fs.statSync(absPath);
             if (stat.isFile() && stat.size <= 2 * 1024 * 1024 && !isProbablyBinaryFile(absPath)) {
-              const rawContent = fs.readFileSync(absPath, "utf8").replace(/^\uFEFF/, "");
-              const normContent = rawContent.replace(/\r\n/g, "\n");
+              const normContent = fs.readFileSync(absPath, "utf8").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
               const lines = normContent.split("\n");
               for (const h of edit.hunks) {
                 if (!h || !h.target || h.replaceAll === true) continue;
                 if (h.startLine === undefined && h.endLine === undefined) continue;
                 const normTarget = h.target.replace(/\r\n/g, "\n");
                 const sIdx = Math.max(0, (Number(h.startLine) || 1) - 1);
-                const eIdx = Math.min(lines.length, Number(h.endLine) || lines.length);
-                const windowText = lines.slice(sIdx, eIdx).join("\n");
-                if (!windowText.includes(normTarget)) {
+                const eIdx = Math.min(lines.length, h.endLine !== undefined ? Number(h.endLine) : lines.length);
+                if (!lines.slice(sIdx, eIdx).join("\n").includes(normTarget)) {
                   const uniqueLine = findUniqueMatchLine(normContent, normTarget);
                   if (uniqueLine !== null) {
                     delete h.startLine;

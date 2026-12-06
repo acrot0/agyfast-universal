@@ -363,6 +363,14 @@ async function main() {
   assert.ok(mdEdit.text.includes("fileUri->path") && mdEdit.text.includes("sample.js"), mdEdit.text);
   uriClient.stop();
 
+  const { normalizeFileUri } = await import("./adapter.mjs");
+  const localhostUri = normalizeFileUri("file://localhost/E:/antigravity/workplace/foo.ts");
+  assert.equal(localhostUri.changed, true);
+  assert.equal(localhostUri.value.startsWith("\\\\localhost"), false);
+  if (process.platform === "win32") {
+    assert.equal(localhostUri.value, "E:\\antigravity\\workplace\\foo.ts");
+  }
+
   // 6. Instrumentation: serverInfo.agyfast fingerprint (strict-gated) + opt-in usage log
   const initPayload = {
     protocolVersion: "2024-11-05",

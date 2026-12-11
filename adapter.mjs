@@ -424,6 +424,25 @@ export function coerceToolArgs(toolName, rawArgs, options = {}) {
       coerceSemiField(args.verify, "command", notes);
     }
     coerceObjectArrayField(args, "edits", "edits->array", notes);
+    const verifyStr = typeof args.verify === "string" ? args.verify : (args.verify && typeof args.verify === "object" ? args.verify.command : "");
+    if (typeof verifyStr === "string" && /^\s*node(?:\.exe)?(?:\s+--?[a-z0-9-]+)*\s+(?:--check|-c)\s*$/i.test(verifyStr)) {
+      const jsTargets = Array.isArray(args.edits)
+        ? args.edits.map((e) => (e && typeof e.path === "string" ? e.path : "")).filter((p) => /\.(?:c|m)?js$/i.test(p))
+        : [];
+      if (jsTargets.length > 0) {
+        const appended = `${verifyStr.trim()} ${jsTargets.map((p) => (/\s/.test(p) ? `"${p}"` : p)).join(" ")}`;
+        if (typeof args.verify === "string") args.verify = appended;
+        else args.verify.command = appended;
+        notes.push("verify:auto-target");
+      } else {
+        return {
+          args: rawArgs,
+          notes: [],
+          requestedMaxChars,
+          validationError: "verify 'node --check' requires an explicit target file path (bare 'node --check' reads empty stdin and silently exits 0).",
+        };
+      }
+    }
     if (Array.isArray(args.edits)) {
       const baseCwd = typeof args.cwd === "string" && args.cwd ? args.cwd : process.cwd();
       for (const edit of args.edits) {
